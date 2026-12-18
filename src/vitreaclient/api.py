@@ -134,6 +134,7 @@ class VitreaSocket:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._keepalive: Optional[VitreaKeepAliveHandler] = None
         self._read_task: Optional[asyncio.Task] = None
+        self._reconnect_task: Optional[asyncio.Task] = None
         self._mutex = asyncio.Lock()
         self._reconnect_mutex = asyncio.Lock()  # Separate mutex for reconnection
         self._state_mutex = asyncio.Lock()  # New mutex for state synchronization
@@ -147,18 +148,20 @@ class VitreaSocket:
     def _create_new_socket(self) -> socket.socket:
         return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
-    async def connect(self, force_enable_maintenance: bool = True) -> None:
+    def _has_open_writer(self) -> bool:
+        return self._writer is not None and not self._writer.is_closing()
+
+    async def connect(self, force_enable_maintenance: bool = True, max_attempts: Optional[int] = None) -> None:
         # Only re-enable connection maintenance when explicitly requested (default True for backward compatibility)
         # This allows internal reconnection logic to preserve the current maintenance state
         if force_enable_maintenance:
             self._should_maintain_connection = True
 
-        if self._writer is not None and not self._writer.is_closing():
+        if self._has_open_writer():
             _LOGGER.debug("Already connected to Vitrea box")
             return  # Already connected
 
-        # Call _reconnect without holding mutex to prevent deadlock
-        await self._reconnect()
+        await self._reconnect(max_attempts)
 
     async def connect_with_coordination(self, caller_context: str = "Unknown") -> bool:
         """Attempt connection with proper coordination for external callers like keepalive.
@@ -175,21 +178,21 @@ class VitreaSocket:
             return False
 
         # Check if already connected
-        if self._writer is not None and not self._writer.is_closing():
+        if self._has_open_writer():
             _LOGGER.debug(f"{caller_context}: Already connected, skipping attempt")
             return False
 
-        # Use main mutex to ensure coordination across all connection attempts
-        async with self._mutex:
-            try:
-                # Re-enable connection maintenance when connect is explicitly called
-                self._should_maintain_connection = True
-                await self._reconnect()
-                _LOGGER.debug(f"{caller_context}: Successfully triggered reconnection")
-                return True
-            except Exception as e:
-                _LOGGER.debug(f"{caller_context}: Connection attempt failed: {e}")
-                return False
+        # Don't hold the main mutex here: this can retry for as long as the box is
+        # offline, and every write would wait for it
+        try:
+            # Re-enable connection maintenance when connect is explicitly called
+            self._should_maintain_connection = True
+            await self._reconnect()
+            _LOGGER.debug(f"{caller_context}: Successfully triggered reconnection")
+            return True
+        except Exception as e:
+            _LOGGER.debug(f"{caller_context}: Connection attempt failed: {e}")
+            return False
 
     def is_connected(self) -> bool:
         """Check if the socket is connected with proper synchronization."""
@@ -215,7 +218,10 @@ class VitreaSocket:
         async with self._state_mutex:
             self._is_reconnecting = state
 
-    async def _reconnect(self) -> None:
+    async def _reconnect(self, max_attempts: Optional[int] = None) -> None:
+        if max_attempts is None:
+            max_attempts = self._max_reconnect_attempts
+
         # First check if we should proceed without holding any locks
         if not self._should_maintain_connection:
             _LOGGER.debug("Connection maintenance disabled, skipping reconnection")
@@ -232,7 +238,7 @@ class VitreaSocket:
         try:
             self._reconnect_attempt = 0
 
-            while (self._max_reconnect_attempts is None or self._reconnect_attempt < self._max_reconnect_attempts) and self._should_maintain_connection:
+            while (max_attempts is None or self._reconnect_attempt < max_attempts) and self._should_maintain_connection:
                 self._reconnect_attempt += 1
                 try:
                     _LOGGER.debug(f"Reconnection attempt {self._reconnect_attempt}")
@@ -245,6 +251,11 @@ class VitreaSocket:
                         asyncio.open_connection(self.host, self.port),
                         timeout=10
                     )
+
+                    if not self._should_maintain_connection:
+                        _LOGGER.debug("Disconnected while connecting, closing the new connection")
+                        await self.cleanup_connection()
+                        return
 
                     self._socket = self._writer.get_extra_info('socket')
                     self.sock = self._socket
@@ -276,8 +287,8 @@ class VitreaSocket:
                         _LOGGER.debug("Connection maintenance disabled during reconnection, stopping")
                         return
 
-                    if self._max_reconnect_attempts is not None and self._reconnect_attempt >= self._max_reconnect_attempts:
-                        _LOGGER.error(f"Failed to connect to Vitrea box after {self._max_reconnect_attempts} attempts: {e}")
+                    if max_attempts is not None and self._reconnect_attempt >= max_attempts:
+                        _LOGGER.error(f"Failed to connect to Vitrea box after {max_attempts} attempts: {e}")
                         raise ConnectionError(f"Failed to connect to Vitrea box: {e}")
 
                     # Calculate delay and sleep between attempts
@@ -295,8 +306,8 @@ class VitreaSocket:
             self._is_reconnecting = False
 
     async def start_read_task(self) -> None:
-        # Use mutex to prevent race conditions when starting read tasks
-        async with self._mutex:
+        # Not the main mutex: write() holds that one while it reconnects
+        async with self._reconnect_mutex:
             # Cancel any existing task first to ensure clean state
             if self._read_task is not None and not self._read_task.done():
                 _LOGGER.debug("Cancelling existing read task before starting new one")
@@ -341,6 +352,11 @@ class VitreaSocket:
         _LOGGER.info("Initiating disconnect")
         self._should_maintain_connection = False  # Stop automatic reconnection
 
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            await asyncio.wait([self._reconnect_task])
+            self._reconnect_task = None
+
         if self._keepalive is not None:
             await self._keepalive.disable()  # Use async disable for consistency
 
@@ -349,27 +365,30 @@ class VitreaSocket:
     async def close(self) -> None:
         """Properly close the client and all resources."""
         _LOGGER.info("Closing VitreaSocket")
-        self._should_maintain_connection = False
+        await self.disconnect()
 
-        if self._keepalive is not None:
-            await self._keepalive.disable()  # Use async disable
+    async def _restore_connection(self, force_enable_maintenance: bool) -> None:
+        """Make one attempt to reconnect so that a command can be written.
 
-        await self.cleanup_connection()
+        Only one, so the command fails now instead of running when the box comes
+        back, possibly much later. Reconnecting continues in the background.
+        """
+        try:
+            if self._keepalive is not None:
+                await self._keepalive.pause()
+            await self.connect(force_enable_maintenance, max_attempts=1)
+        finally:
+            if not self._has_open_writer():
+                self._schedule_reconnection()
+
+        if not self._has_open_writer():
+            raise ConnectionError("Unable to establish connection for write operation")
 
     async def write(self, data: bytes) -> None:
         async with self._mutex:
-            if self._writer is None or self._writer.is_closing():
+            if not self._has_open_writer():
                 _LOGGER.debug("Writer is None or closing, attempting to reconnect")
-                if self._keepalive is not None:
-                    await self._keepalive.pause()
-                try:
-                    await self.connect()
-                except Exception as e:
-                    _LOGGER.error(f"Failed to reconnect: {e}")
-                    raise
-                if self._writer is None or self._writer.is_closing():
-                    _LOGGER.error("Still no valid connection after reconnect attempt")
-                    raise ConnectionError("Unable to establish connection for write operation")
+                await self._restore_connection(force_enable_maintenance=True)
 
             retry_count = 0
             max_retries = 3
@@ -386,16 +405,9 @@ class VitreaSocket:
 
                     if retry_count < max_retries:
                         _LOGGER.debug("Attempting to reconnect after write error...")
-                        if self._keepalive is not None:
-                            await self._keepalive.pause()
-                        try:
-                            await self.cleanup_connection()
-                            # Don't force re-enable maintenance - preserve current state during write retry
-                            await self.connect(force_enable_maintenance=False)
-                        except Exception as reconnect_error:
-                            _LOGGER.error(f"Reconnection failed (attempt {retry_count}): {reconnect_error}")
-                            if retry_count == max_retries - 1:
-                                raise ConnectionError(f"Failed to write data after {max_retries} attempts: {e}")
+                        await self.cleanup_connection()
+                        # Don't force re-enable maintenance - preserve current state during write retry
+                        await self._restore_connection(force_enable_maintenance=False)
                     else:
                         raise ConnectionError(f"Failed to write data after {max_retries} attempts: {e}")
                 except Exception as e:
@@ -469,8 +481,7 @@ class VitreaSocket:
                 # Trigger reconnection and exit this read loop
                 if self._should_maintain_connection:
                     _LOGGER.debug("Triggering reconnection from read loop")
-                    # Schedule reconnection task without blocking this loop
-                    asyncio.create_task(self._trigger_reconnection())
+                    self._handle_connection_lost()
                 break
 
             except Exception as e:
@@ -481,11 +492,27 @@ class VitreaSocket:
                 # Trigger reconnection and exit this read loop
                 if self._should_maintain_connection:
                     _LOGGER.debug("Triggering reconnection from read loop due to unexpected error")
-                    # Schedule reconnection task without blocking this loop
-                    asyncio.create_task(self._trigger_reconnection())
+                    self._handle_connection_lost()
                 break
 
         _LOGGER.debug("Read loop exited")
+
+    def _handle_connection_lost(self) -> None:
+        """Close the dead connection and reconnect in the background.
+
+        Without closing it, a write would still succeed and the command be lost.
+        """
+        self._connection_state.clear()
+        if self._writer is not None:
+            self._writer.close()
+        self._schedule_reconnection()
+
+    def _schedule_reconnection(self) -> None:
+        """Reconnect in the background, unless that is already happening."""
+        if not self._should_maintain_connection:
+            return
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self._trigger_reconnection())
 
     async def _trigger_reconnection(self):
         """Trigger reconnection in a separate task to avoid blocking the read loop."""
@@ -672,6 +699,8 @@ class VitreaKeepAliveHandler:
 
     async def _cancel_task(self) -> None:
         """Cancel keepalive task. Must be called with _task_lock held."""
+        if self._task is asyncio.current_task():
+            return  # The keepalive itself is reconnecting, and a task can't await itself
         if self._task and not self._task.done():
             _LOGGER.debug("Cancelling keepalive task")
             self._task.cancel()
